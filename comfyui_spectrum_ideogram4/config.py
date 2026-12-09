@@ -12,8 +12,8 @@ class SpectrumIdeogram4Config:
     ridge_lambda: float = 0.10
     window_size: float = 2.0
     flex_window: float = 0.75
-    warmup_steps: int = 15
-    tail_actual_steps: int = 2
+    warmup_steps: int = 3
+    tail_actual_steps: int = 1
     max_history: int = 15
     history_storage: str = "system_ram"
     debug: bool = False

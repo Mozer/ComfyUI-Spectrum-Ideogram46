@@ -6,6 +6,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+import comfy.model_prefetch
+
 from .runtime import SpectrumIdeogram4Runtime
 from .sampling import (
     ACTUAL_KEY,
@@ -17,8 +19,9 @@ from .sampling import (
 )
 
 from comfy.ldm.ideogram4.model import (
-    LLM_TOKEN_INDICATOR,
-    OUTPUT_IMAGE_INDICATOR,
+    ASSISTANT_PROMPT_TOKENS,
+    IMAGE_POSITION_OFFSET,
+    SEQUENCE_PADDING_INDICATOR,
     _split_half_rope_matrix,
 )
 from comfy.text_encoders.llama import precompute_freqs_cis
@@ -38,6 +41,12 @@ def locate_native_ideogram4(model: Any) -> tuple[Any | None, str | None]:
 
 
 def is_native_ideogram4(inner: Any) -> bool:
+    """True for ComfyUI's native Ideogram 4 / 4.6 transformer.
+
+    One class covers both generations: Ideogram 4.6 adds the reference-image
+    weights (``ref_latent_proj`` / ``reference_latent_indicator``), which
+    ``is_ideogram46`` checks separately.
+    """
     if inner is None:
         return False
     if inner.__class__.__name__ != "Ideogram4Transformer2DModel":
@@ -57,17 +66,22 @@ def is_native_ideogram4(inner: Any) -> bool:
             "final_layer",
             "_img_to_tokens",
             "_tokens_to_img",
-            "_image_position_ids",
+            "_grid_position_ids",
         )
     )
+
+
+def is_ideogram46(inner: Any) -> bool:
+    """True when the native transformer carries the Ideogram 4.6 reference weights."""
+    return is_native_ideogram4(inner) and getattr(inner, "ref_latent_proj", None) is not None
 
 
 def require_native_ideogram4(model: Any) -> Any:
     inner, _ = locate_native_ideogram4(model)
     if inner is None:
         raise RuntimeError(
-            "Spectrum Apply Ideogram 4 requires ComfyUI's native "
-            "comfy.ldm.ideogram4.model.Ideogram4Transformer2DModel."
+            "Spectrum Apply Ideogram 4 / 4.6 requires ComfyUI's native "
+            "comfy.ldm.ideogram4.model.Ideogram4Transformer2DModel (Ideogram 4 or 4.6)."
         )
     return inner
 
@@ -119,17 +133,59 @@ def _feature_width(inner: Any) -> int:
     return int(inner.head_dim * inner.num_heads)
 
 
+def reference_latents(inner: Any, kwargs: dict[str, Any]) -> tuple[torch.Tensor, ...]:
+    """The reference latents this call uses, mirroring the native ``_forward``.
+
+    The native model drops references when it has no reference projection
+    (Ideogram 4) and keeps them for Ideogram 4.6 even on the image-only
+    unconditional pass.  Raises ``ValueError`` for malformed conditioning.
+    """
+    if getattr(inner, "ref_latent_proj", None) is None:
+        return ()
+    refs = kwargs.get("ref_latents", None)
+    if refs is None:
+        return ()
+    if torch.is_tensor(refs):
+        refs = (refs,)
+    try:
+        resolved = tuple(refs)
+    except TypeError as exc:
+        raise ValueError("Ideogram 4.6 ref_latents must be an iterable of tensors") from exc
+    if not resolved:
+        return ()
+    if not all(torch.is_tensor(ref) and ref.ndim == 4 for ref in resolved):
+        raise ValueError("Ideogram 4.6 ref_latents must be 4D tensors")
+    return resolved
+
+
+def reference_grids(refs: tuple[torch.Tensor, ...]) -> tuple[tuple[int, int], ...]:
+    """Token grids of the reference latents, as the native ``_ref_to_tokens`` yields them.
+
+    A reference token is a 2x2 patch of the packed latent after circular padding
+    to an even size, so the grid is ``(ceil(h / 2), ceil(w / 2))``.
+    """
+    return tuple(
+        ((int(ref.shape[-2]) + 1) // 2, (int(ref.shape[-1]) + 1) // 2) for ref in refs
+    )
+
+
 def _topology_signature(
     inner: Any,
     x: torch.Tensor,
     context: torch.Tensor | None,
     attention_mask: torch.Tensor | None,
     image_token_count: int,
+    ref_grids: tuple[tuple[int, int], ...],
 ) -> tuple[Any, ...]:
+    """Identify the packed sequence and hidden layout for history reuse.
+
+    Ideogram 4.6 packs reference tokens between text and image tokens; a
+    changed reference set must invalidate the actual history.
+    """
     context_shape = None if context is None else tuple(int(value) for value in context.shape[1:])
     mask_shape = None if attention_mask is None else tuple(int(value) for value in attention_mask.shape[1:])
     return (
-        "ideogram4",
+        "ideogram46" if is_ideogram46(inner) else "ideogram4",
         tuple(int(value) for value in x.shape[1:]),
         context_shape,
         mask_shape,
@@ -138,103 +194,148 @@ def _topology_signature(
         int(len(inner.layers)),
         int(inner.head_dim),
         tuple(int(value) for value in inner.mrope_section),
+        tuple((int(row), int(col)) for row, col in ref_grids),
     )
 
 
-def _packed_inputs(
+def _sequence_inputs(
     inner: Any,
     x: torch.Tensor,
     context: torch.Tensor | None,
     attention_mask: torch.Tensor | None,
     gh: int,
     gw: int,
-) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, int]:
-    batch_size = x.shape[0]
-    img_tokens = inner._img_to_tokens(x)
-    image_token_count = img_tokens.shape[1]
+    ref_latents: tuple[torch.Tensor, ...],
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    int,
+    int,
+]:
+    """Build the packed inputs exactly like the native ``_forward`` does.
+
+    Ideogram 4 packs ``[text, image]``; Ideogram 4.6 packs
+    ``[text, references, image]`` and drops the prompt template's trailing
+    ``<|im_start|>assistant\\n`` when references are present.  Returns
+    ``(llm_features, ref_tokens, img_tokens, position_ids, text_mask,
+    text_length, ref_count)``.
+    """
     device = x.device
+    img_tokens = inner._img_to_tokens(x)
 
-    if context is None:
-        position_ids = inner._image_position_ids(gh, gw, device).unsqueeze(0).expand(batch_size, image_token_count, 3)
-        indicator = torch.full(
-            (batch_size, image_token_count), OUTPUT_IMAGE_INDICATOR, dtype=torch.long, device=device
+    text_length = 0
+    positions: list[torch.Tensor] = []
+    if context is not None:
+        if ref_latents:
+            # the encoder is causal, so dropping the trailing tokens equals
+            # encoding the prompt without them
+            context = context[:, :-ASSISTANT_PROMPT_TOKENS]
+            if attention_mask is not None:
+                attention_mask = attention_mask[:, :-ASSISTANT_PROMPT_TOKENS]
+        text_length = int(context.shape[1])
+        positions.append(
+            torch.arange(text_length, device=device).view(-1, 1).expand(text_length, 3)
         )
-        return None, img_tokens, position_ids, None, indicator, 0
 
-    text_length = context.shape[1]
-    sequence_length = text_length + image_token_count
-    latent_dim = img_tokens.shape[-1]
-    packed = torch.zeros(batch_size, sequence_length, latent_dim, dtype=img_tokens.dtype, device=device)
-    packed[:, text_length:] = img_tokens
+    ref_tokens = None
+    ref_count = 0
+    if ref_latents:
+        # Qwen-VL style: each reference grid starts one position past the
+        # previous one's extent, the first right after the text.
+        parts = []
+        start = text_length
+        for ref in ref_latents:
+            tokens, rh, rw = inner._ref_to_tokens(ref)
+            parts.append(tokens)
+            positions.append(inner._grid_position_ids(rh, rw, start, device))
+            start += max(rh, rw) + 1
+        ref_tokens = torch.cat(parts, dim=1)
+        ref_count = int(ref_tokens.shape[1])
 
-    text_pos = torch.arange(text_length, device=device).view(-1, 1).expand(text_length, 3)
-    image_pos = inner._image_position_ids(gh, gw, device)
-    position_ids = torch.cat([text_pos, image_pos], dim=0).unsqueeze(0).expand(batch_size, sequence_length, 3)
-
-    indicator = torch.empty(batch_size, sequence_length, dtype=torch.long, device=device)
-    indicator[:, :text_length] = LLM_TOKEN_INDICATOR
-    indicator[:, text_length:] = OUTPUT_IMAGE_INDICATOR
-
-    attn_mask = None
-    if attention_mask is not None:
-        segment_ids = torch.ones(batch_size, sequence_length, dtype=torch.long, device=device)
-        padding = attention_mask == 0
-        segment_ids[:, :text_length][padding] = -1
-        indicator[:, :text_length][padding] = 0
-        attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
-    return context, packed, position_ids, attn_mask, indicator, text_length
+    positions.append(inner._grid_position_ids(gh, gw, IMAGE_POSITION_OFFSET, device))
+    position_ids = torch.cat(positions, dim=0)
+    return context, ref_tokens, img_tokens, position_ids, attention_mask, text_length, ref_count
 
 
-def _backbone(
+def _backbone_features(
     inner: Any,
     llm_features: torch.Tensor | None,
-    x: torch.Tensor,
+    ref_tokens: torch.Tensor | None,
+    img_tokens: torch.Tensor,
     t: torch.Tensor,
     position_ids: torch.Tensor,
-    attn_mask: torch.Tensor | None,
-    indicator: torch.Tensor,
+    text_mask: torch.Tensor | None,
     transformer_options: dict[str, Any],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    indicator = indicator.to(torch.long)
-    output_image_mask = (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
+    """Run the native packed backbone, returning ``(hidden, adaln_input)``.
 
-    x = x * output_image_mask
-    h = inner.input_proj(x) * output_image_mask
+    This mirrors ``Ideogram4Transformer._backbone`` up to (but excluding) the
+    native final head, so Spectrum can forecast the image-token hidden features
+    and still emit through ComfyUI's native output head.
+    """
+    batch_size, image_token_count, _ = img_tokens.shape
+    device = img_tokens.device
 
-    t_cond = inner.t_embedding(t, dtype=x.dtype)
+    t_cond = inner.t_embedding(t, dtype=img_tokens.dtype)
     if t.dim() == 1:
         t_cond = t_cond.unsqueeze(1)
     adaln_input = F.silu(inner.adaln_proj(t_cond))
 
+    parts = []
+    text_length = 0
     if llm_features is not None:
-        text_length = llm_features.shape[1]
-        text_mask = (indicator[:, :text_length] == LLM_TOKEN_INDICATOR).to(x.dtype).unsqueeze(-1)
-        llm = inner.llm_cond_norm(llm_features * text_mask)
-        llm = inner.llm_cond_proj(llm) * text_mask
-        h[:, :text_length] = h[:, :text_length] + llm
+        text_length = int(llm_features.shape[1])
+        if text_mask is None:
+            parts.append(inner.llm_cond_proj(inner.llm_cond_norm(llm_features)))
+        else:
+            # native rebinds text_mask to (B, L, 1) here; the segment mask below
+            # relies on that shape
+            text_mask = text_mask.to(llm_features.dtype).unsqueeze(-1)
+            parts.append(inner.llm_cond_proj(inner.llm_cond_norm(llm_features * text_mask)) * text_mask)
+    if ref_tokens is not None:
+        parts.append(inner.ref_latent_proj(ref_tokens))
+    parts.append(inner.input_proj(img_tokens))
+    hidden = torch.cat(parts, dim=1)
+    conditional_length = int(hidden.shape[1]) - image_token_count
 
-    h = h + inner.embed_image_indicator(
-        (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long), out_dtype=h.dtype
-    )
+    is_image = torch.zeros(hidden.shape[1], dtype=torch.long, device=device)
+    is_image[conditional_length:] = 1
+    hidden = hidden + inner.embed_image_indicator(is_image, out_dtype=hidden.dtype)
+    if inner.reference_latent_indicator is not None:  # 4.6 adds it to every token, index 0 off the references
+        is_ref = torch.zeros(hidden.shape[1], dtype=torch.long, device=device)
+        is_ref[text_length:conditional_length] = 1
+        hidden = hidden + inner.reference_latent_indicator(is_ref, out_dtype=hidden.dtype)
 
+    # Qwen3-VL interleaved MRoPE; position_ids (L, 3) -> (3, L) (same across batch).
     freqs_cis = precompute_freqs_cis(
         inner.head_dim,
-        position_ids[0].transpose(0, 1),
+        position_ids.transpose(0, 1),
         inner.rope_theta,
         rope_dims=inner.mrope_section,
         interleaved_mrope=True,
-        device=position_ids.device,
+        device=device,
     )
     freqs_cis = _split_half_rope_matrix(freqs_cis)
 
-    if attn_mask is not None and attn_mask.dtype == torch.bool:
-        attn_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(
-            ~attn_mask, -torch.finfo(h.dtype).max
+    # Block-diagonal mask from segment ids: padded text tokens form their own segment.
+    attn_mask = None
+    if text_mask is not None:
+        segment_ids = torch.ones(batch_size, hidden.shape[1], dtype=torch.long, device=device)
+        segment_ids[:, :text_length][text_mask[..., 0] == 0] = SEQUENCE_PADDING_INDICATOR
+        attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
+        attn_mask = torch.zeros_like(attn_mask, dtype=hidden.dtype).masked_fill_(
+            ~attn_mask, -torch.finfo(hidden.dtype).max
         )
 
+    prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(inner.layers), device, transformer_options)
     for layer in inner.layers:
-        h = layer(h, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
-    return h, adaln_input
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, layer, hidden.dtype)
+        hidden = layer(hidden, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
+    return hidden, adaln_input
 
 
 def _sanitize_prediction(feature: torch.Tensor, dtype: torch.dtype) -> torch.Tensor | None:
@@ -264,11 +365,20 @@ def _run_with_spectrum(
     context: torch.Tensor | None,
     attention_mask: torch.Tensor | None,
     transformer_options: dict[str, Any],
+    ref_latents: tuple[torch.Tensor, ...],
 ) -> torch.Tensor:
     batch_size, _, gh, gw = x.shape
     image_token_count = gh * gw
+    ref_grids = reference_grids(ref_latents)
     labels = _model_branch_labels(inner, transformer_options, batch_size)
-    topology = _topology_signature(inner, x, context, attention_mask, image_token_count)
+    topology = _topology_signature(
+        inner,
+        x,
+        context,
+        attention_mask,
+        image_token_count,
+        ref_grids,
+    )
     expected_shape = (batch_size, image_token_count, _feature_width(inner))
     call_id, actual = runtime.begin_model_call(
         run_id,
@@ -298,23 +408,30 @@ def _run_with_spectrum(
                 return -inner._tokens_to_img(output, gh, gw)
             runtime.fallback_current_step(run_id, step_id, "forecast feature sanitization produced no finite values")
 
-    llm_features, packed, position_ids, attn_mask, indicator, text_length = _packed_inputs(
-        inner, x, context, attention_mask, gh, gw
+    llm_features, ref_tokens, img_tokens, position_ids, text_mask, text_length, ref_count = _sequence_inputs(
+        inner,
+        x,
+        context,
+        attention_mask,
+        gh,
+        gw,
+        ref_latents,
     )
-    hidden, adaln_input = _backbone(
+    hidden, adaln_input = _backbone_features(
         inner,
         llm_features,
-        packed,
+        ref_tokens,
+        img_tokens,
         t,
         position_ids,
-        attn_mask,
-        indicator,
+        text_mask,
         transformer_options,
     )
-    feature = hidden[:, text_length:]
+    feature_start = text_length + ref_count
+    feature = hidden[:, feature_start:]
     runtime.observe_actual(run_id, step_id, call_id, feature)
-    output = inner.final_layer(hidden, adaln_input)
-    return -inner._tokens_to_img(output[:, text_length:], gh, gw)
+    output = inner.final_layer(hidden[:, feature_start:], adaln_input)
+    return -inner._tokens_to_img(output, gh, gw)
 
 
 def diffusion_model_wrapper(
@@ -335,13 +452,28 @@ def diffusion_model_wrapper(
 
     inner = executor.class_obj
     if not is_native_ideogram4(inner):
-        runtime.fallback_current_step(int(run_id), int(step_id), "diffusion model is not native Ideogram4")
+        runtime.fallback_current_step(int(run_id), int(step_id), "diffusion model is not the native Ideogram 4/4.6 transformer")
         return executor(x, timesteps, context, attention_mask, options, **kwargs)
     if not torch.is_tensor(x) or x.ndim != 4 or not torch.is_tensor(timesteps):
-        runtime.fallback_current_step(int(run_id), int(step_id), "Ideogram4 input tensors are not in the native layout")
+        runtime.fallback_current_step(int(run_id), int(step_id), "Ideogram 4/4.6 input tensors are not in the native layout")
         return executor(x, timesteps, context, attention_mask, options, **kwargs)
     if context is not None and not torch.is_tensor(context):
-        runtime.fallback_current_step(int(run_id), int(step_id), "Ideogram4 context is not a tensor")
+        runtime.fallback_current_step(int(run_id), int(step_id), "Ideogram 4/4.6 context is not a tensor")
+        return executor(x, timesteps, context, attention_mask, options, **kwargs)
+    if attention_mask is not None and not torch.is_tensor(attention_mask):
+        runtime.fallback_current_step(int(run_id), int(step_id), "Ideogram 4/4.6 attention mask is not a tensor")
+        return executor(x, timesteps, context, attention_mask, options, **kwargs)
+
+    try:
+        ref_latents = reference_latents(inner, kwargs)
+    except ValueError as exc:
+        LOG.warning(
+            "Spectrum Ideogram 4/4.6 could not read reference conditioning, re-running natively: %s",
+            exc,
+        )
+        runtime.fallback_current_step(
+            int(run_id), int(step_id), "Ideogram 4.6 reference conditioning could not be read"
+        )
         return executor(x, timesteps, context, attention_mask, options, **kwargs)
 
     return _run_with_spectrum(
@@ -355,6 +487,7 @@ def diffusion_model_wrapper(
         context,
         attention_mask,
         options,
+        ref_latents,
     )
 
 

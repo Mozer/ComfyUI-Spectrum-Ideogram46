@@ -26,7 +26,7 @@ def _effective_bootstrap_first_forecast(*, requested: bool, degree: int, warmup_
     if not requested or (degree == 1 and warmup_steps <= 1):
         return requested
     LOG.warning(
-        "Spectrum Ideogram4: bootstrap_first_forecast requires degree=1 and warmup_steps<=1; "
+        "Spectrum Ideogram 4/4.6: bootstrap_first_forecast requires degree=1 and warmup_steps<=1; "
         "disabling it for this execution."
     )
     return False
@@ -53,8 +53,26 @@ class SpectrumApplyIdeogram4:
                 "ridge_lambda": ("FLOAT", {"default": 0.10, "min": 0.0, "max": 10.0, "step": 0.01}),
                 "window_size": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 16.0, "step": 0.05}),
                 "flex_window": ("FLOAT", {"default": 0.75, "min": 0.0, "max": 8.0, "step": 0.05}),
-                "warmup_steps": ("INT", {"default": 15, "min": 0, "max": 64, "step": 1}),
-                "tail_actual_steps": ("INT", {"default": 2, "min": 0, "max": 64, "step": 1}),
+                "warmup_steps": (
+                    "INT",
+                    {
+                        "default": 3,
+                        "min": 0,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": "Actual steps before forecasting. The default 3 works with Ideogram 4.6's 12-step schedule.",
+                    },
+                ),
+                "tail_actual_steps": (
+                    "INT",
+                    {
+                        "default": 1,
+                        "min": 0,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": "Actual steps kept at the end of the schedule. The default 1 works with Ideogram 4.6's 12-step schedule.",
+                    },
+                ),
                 "max_history": ("INT", {"default": 15, "min": 2, "max": 64, "step": 1}),
                 "debug": ("BOOLEAN", {"default": False}),
             },
@@ -126,7 +144,9 @@ class SpectrumApplyIdeogram4:
 
 
 NODE_CLASS_MAPPINGS = {"SpectrumApplyIdeogram4": SpectrumApplyIdeogram4}
-NODE_DISPLAY_NAME_MAPPINGS = {"SpectrumApplyIdeogram4": "Spectrum Apply Ideogram 4"}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "SpectrumApplyIdeogram4": "Spectrum Apply Ideogram 4 / 4.6",
+}
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",
