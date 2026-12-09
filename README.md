@@ -14,8 +14,7 @@ It works with both generations of ComfyUI's native model
 - **Ideogram 4.6** — the same native model with reference-image conditioning
   (`ref_latent_proj`, the packed `[text, references, image]` sequence).
   Ideogram 4.6 is now part of ComfyUI itself, so this node reads the native
-  model's references directly; the old `ComfyUI-Ideogram46` community pack is
-  no longer required to run 4.6 and this node does not depend on it.
+  model's references directly;
 
 ## Installation
 
