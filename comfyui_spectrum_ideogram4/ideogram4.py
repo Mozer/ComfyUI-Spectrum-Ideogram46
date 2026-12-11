@@ -341,17 +341,20 @@ def _backbone_features(
 def _sanitize_prediction(feature: torch.Tensor, dtype: torch.dtype) -> torch.Tensor | None:
     if not dtype.is_floating_point:
         return None
-    feature_fp32 = feature.to(torch.float32)
-    finite = torch.isfinite(feature_fp32)
-    if not bool(finite.any().item()):
-        return None
+    if feature.dtype != dtype:
+        feature = feature.to(dtype)
     limits = torch.finfo(dtype)
-    return torch.nan_to_num(
-        feature_fp32,
-        nan=0.0,
-        posinf=limits.max,
-        neginf=limits.min,
-    ).clamp(min=limits.min, max=limits.max).to(dtype)
+    try:
+        # In-place sanitization avoids the previous fp32 round-trip and GPU
+        # synchronization on every forecast step.
+        feature.nan_to_num_(nan=0.0, posinf=limits.max, neginf=limits.min)
+        feature.clamp_(min=limits.min, max=limits.max)
+        return feature
+    except RuntimeError:
+        sanitized = feature.to(torch.float32)
+        sanitized.nan_to_num_(nan=0.0, posinf=limits.max, neginf=limits.min)
+        sanitized.clamp_(min=limits.min, max=limits.max)
+        return sanitized.to(dtype)
 
 
 def _run_with_spectrum(
@@ -379,7 +382,11 @@ def _run_with_spectrum(
         image_token_count,
         ref_grids,
     )
-    expected_shape = (batch_size, image_token_count, _feature_width(inner))
+    forecast_target = str(runtime.config.forecast_target)
+    if forecast_target == "output":
+        expected_shape = (batch_size, image_token_count, int(getattr(inner, "in_channels", x.shape[1])))
+    else:
+        expected_shape = (batch_size, image_token_count, _feature_width(inner))
     call_id, actual = runtime.begin_model_call(
         run_id,
         step_id,
@@ -400,6 +407,8 @@ def _run_with_spectrum(
         if predicted is not None:
             sanitized = _sanitize_prediction(predicted, x.dtype)
             if sanitized is not None:
+                if forecast_target == "output":
+                    return -inner._tokens_to_img(sanitized, gh, gw)
                 t_cond = inner.t_embedding(t, dtype=x.dtype)
                 if t.dim() == 1:
                     t_cond = t_cond.unsqueeze(1)
@@ -429,8 +438,11 @@ def _run_with_spectrum(
     )
     feature_start = text_length + ref_count
     feature = hidden[:, feature_start:]
-    runtime.observe_actual(run_id, step_id, call_id, feature)
-    output = inner.final_layer(hidden[:, feature_start:], adaln_input)
+    output = inner.final_layer(feature, adaln_input)
+    if forecast_target == "output":
+        runtime.observe_actual(run_id, step_id, call_id, output)
+    else:
+        runtime.observe_actual(run_id, step_id, call_id, feature)
     return -inner._tokens_to_img(output, gh, gw)
 
 

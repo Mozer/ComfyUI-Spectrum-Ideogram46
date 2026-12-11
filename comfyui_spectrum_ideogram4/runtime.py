@@ -360,11 +360,10 @@ class SpectrumIdeogram4Runtime:
             raise RuntimeError(f"actual Ideogram4 feature shape {tuple(feature.shape)} does not match {call.expected_shape}")
         started = time.perf_counter()
         try:
-            detached = feature.detach()
-            if self.config.history_storage == "vram":
-                archived = detached.clone(memory_format=torch.contiguous_format)
-            else:
-                archived = detached.to(device="cpu", dtype=feature.dtype, copy=True).contiguous()
+            # Keep the raw feature on its own device. The forecaster owns one
+            # compact stack (pinned CPU or VRAM) and copies into it once during
+            # finalization, eliminating a second archive copy per actual step.
+            archived = feature.detach()
         finally:
             self.stats.history_archive_seconds += time.perf_counter() - started
         call.observed_actual = True
@@ -403,7 +402,7 @@ class SpectrumIdeogram4Runtime:
 
         history_shape = self.forecaster.feature_shape
         if history_shape is None or tuple(call.expected_shape[1:]) != tuple(history_shape[1:]):
-            self._fallback_or_retry(step, "Ideogram4 image-token count or hidden width changed")
+            self._fallback_or_retry(step, "Ideogram4 image-token count or forecast width changed")
             return None
         if step.bootstrap_forecast and self.forecaster.history_length != 1:
             self._fallback_or_retry(step, "one-point bootstrap forecast requires exactly one actual history entry")
@@ -573,7 +572,11 @@ class SpectrumIdeogram4Runtime:
             f"history_update_s={self.stats.history_update_seconds:.3f} "
             f"forecast_predict_s={self.stats.forecast_prediction_seconds:.3f} "
             f"history_storage={self.config.history_storage} "
+            f"history_resolved={self.forecaster.resolved_storage!r} "
             f"history_device={str(self.forecaster.history_device)!r} "
+            f"history_slots={self.forecaster.capacity} "
             f"history_mib={self.forecaster.history_tensor_bytes / (1024 * 1024):.1f} "
+            f"forecast_target={self.config.forecast_target} "
+            f"max_consecutive_forecasts={self.config.max_consecutive_forecasts} "
             f"reason={self.stats.disable_reason!r}"
         )

@@ -14,8 +14,10 @@ class SpectrumIdeogram4Config:
     flex_window: float = 0.75
     warmup_steps: int = 3
     tail_actual_steps: int = 1
-    max_history: int = 15
-    history_storage: str = "system_ram"
+    max_history: int = 8
+    history_storage: str = "auto"
+    forecast_target: str = "hidden"
+    max_consecutive_forecasts: int = 2
     debug: bool = False
     force_actual: bool = False
     bootstrap_first_forecast: bool = False
@@ -55,6 +57,14 @@ class SpectrumIdeogram4Config:
             raise ValueError("tail_actual_steps must be an integer >= 0")
         if isinstance(self.max_history, bool) or not isinstance(self.max_history, int) or self.max_history < self.min_fit_points:
             raise ValueError(f"max_history must be an integer >= {self.min_fit_points} for degree {self.degree}")
-        if self.history_storage not in {"system_ram", "vram"}:
-            raise ValueError("history_storage must be 'system_ram' or 'vram'")
+        if self.history_storage not in {"auto", "system_ram", "vram"}:
+            raise ValueError("history_storage must be 'auto', 'system_ram' or 'vram'")
+        if self.forecast_target not in {"hidden", "output"}:
+            raise ValueError("forecast_target must be 'hidden' or 'output'")
+        if (
+            isinstance(self.max_consecutive_forecasts, bool)
+            or not isinstance(self.max_consecutive_forecasts, int)
+            or self.max_consecutive_forecasts < 1
+        ):
+            raise ValueError("max_consecutive_forecasts must be an integer >= 1")
         return self

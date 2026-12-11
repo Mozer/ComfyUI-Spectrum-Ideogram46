@@ -60,13 +60,42 @@ The older Ideogram 4 model is also supported by this node.
 | Flex window | `0.75` |
 | Warmup steps | `3` |
 | Tail actual steps | `1` |
-| Max history | `15` |
+| Max history | `8` |
+| History storage | `auto` |
+| Max consecutive forecasts | `2` |
+| Forecast target | `hidden` |
 
-The defaults suit Ideogram 4.6's 12-step schedule: steps 0–2 run actual,
-steps 3–10 are forecast, and the last step runs actual again. On Ideogram 4's
-20-step schedule the same defaults forecast more aggressively; the earlier
-tuning (warmup `15`, tail `2`) is still available as node inputs if you want
-fewer forecasts there.
+The defaults are tuned for Ideogram 4.6 at 4 MP on a 12-step schedule. Warmup
+`3` keeps the first three evaluations actual; the adaptive window then skips
+solver steps while the consecutive-forecast cap keeps the forecast streak
+bounded. At 12 steps the scheduler resolves to seven actual and five forecast
+solver steps, with the final actual step included.
+
+Measured speed for Ideogram 4.6 (t2i, 4 MP, 12 steps, int8, SageAttention,
+RTX 3090, 3 warmup steps):
+
+```text
+No Spectrum:             00:30
+Spectrum default settings: 00:16
+```
+
+That is roughly 1.9x faster with the defaults above. On Ideogram 4's 20-step
+schedule use warmup `15` and tail `2` if you want fewer forecasts there.
+
+`history_storage=auto` keeps the bounded history in VRAM when it fits
+comfortably in free VRAM and otherwise falls back to pinned system RAM. The
+forecaster uses one preallocated ring buffer, so forecast steps need a single
+vectorized weighted sum rather than streaming each history entry separately.
+
+`forecast_target=output` is an experimental speed path: it forecasts the much
+smaller final tokens instead of the 4608-wide hidden features. It removes the
+final projection from forecast steps and shrinks history traffic dramatically,
+but compare quality against the default `hidden` target before relying on it.
+
+If forecasts introduce artifacts, raise `warmup_steps` to `4` and set
+`max_consecutive_forecasts` to `1`. For deliberately aggressive testing try
+`warmup_steps=2`, `window_size=3.0`, `flex_window=1.0`, and
+`max_consecutive_forecasts=3`, or switch `forecast_target` to `output`.
 
 The node requires ComfyUI's native `Ideogram4Transformer2DModel`. Spectrum step
 tracking is supported for Euler, Euler CFG++, RES multistep, and RES multistep

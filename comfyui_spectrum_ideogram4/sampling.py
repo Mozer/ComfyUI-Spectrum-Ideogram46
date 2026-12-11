@@ -43,11 +43,15 @@ def sampler_is_supported(sampler: Any) -> bool:
 
 
 def max_consecutive_forecasts(sampler: Any) -> int | None:
+    # Legacy helper retained for imports; outer_sample_wrapper now uses the
+    # runtime config value so the cap can be tuned from the node.
     return 1 if sampler_is_supported(sampler) else None
 
 
 def min_actual_steps_after_forecast(sampler: Any) -> int:
-    return 1 if sampler_is_supported(sampler) else 0
+    # The consecutive-forecast cap is the safety boundary. Forcing an actual
+    # step after every forecast needlessly removes Spectrum's scheduled skips.
+    return 0
 
 
 def min_tail_actual_steps(sampler: Any) -> int:
@@ -144,7 +148,7 @@ def outer_sample_wrapper(
         sigmas,
         name,
         supported_sampler=sampler_is_supported(sampler),
-        max_consecutive_forecasts=max_consecutive_forecasts(sampler),
+        max_consecutive_forecasts=runtime.config.max_consecutive_forecasts,
         min_actual_steps_after_forecast=min_actual_steps_after_forecast(sampler),
         min_tail_actual_steps=min_tail_actual_steps(sampler),
     )

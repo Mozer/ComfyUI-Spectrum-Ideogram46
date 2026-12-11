@@ -60,7 +60,7 @@ class SpectrumApplyIdeogram4:
                         "min": 0,
                         "max": 64,
                         "step": 1,
-                        "tooltip": "Actual steps before forecasting. The default 3 works with Ideogram 4.6's 12-step schedule.",
+                        "tooltip": "Actual steps before forecasting. The default 3 is tuned for Ideogram 4.6 at 4 MP on a 12-step schedule; lower it to 2 for more speed if the forecast still looks clean.",
                     },
                 ),
                 "tail_actual_steps": (
@@ -73,16 +73,45 @@ class SpectrumApplyIdeogram4:
                         "tooltip": "Actual steps kept at the end of the schedule. The default 1 works with Ideogram 4.6's 12-step schedule.",
                     },
                 ),
-                "max_history": ("INT", {"default": 15, "min": 2, "max": 64, "step": 1}),
+                "max_history": (
+                    "INT",
+                    {
+                        "default": 8,
+                        "min": 2,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": "Recent actual snapshots kept for the fit; 8 keeps transfers bounded without changing 12-step schedules.",
+                    },
+                ),
                 "debug": ("BOOLEAN", {"default": False}),
             },
             "optional": {
-                "history_storage": (["system_ram", "vram"], {"default": "system_ram"}),
+                "history_storage": (
+                    ["auto", "system_ram", "vram"],
+                    {"default": "auto", "tooltip": "auto uses VRAM when the bounded history fits there, otherwise pinned system RAM."},
+                ),
                 "bootstrap_first_forecast": (
                     "BOOLEAN",
                     {
                         "default": False,
                         "tooltip": "Use a one-point hold for solver step 1. Requires degree=1 and warmup_steps<=1.",
+                    },
+                ),
+                "max_consecutive_forecasts": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 1,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": "Safety cap on consecutive forecast steps; 2 allows the adaptive window to skip one more actual step per schedule than 1.",
+                    },
+                ),
+                "forecast_target": (
+                    ["hidden", "output"],
+                    {
+                        "default": "hidden",
+                        "tooltip": "hidden is the proven Spectrum space. output forecasts the much smaller final tokens directly; try it for more speed and check quality.",
                     },
                 ),
             },
@@ -106,8 +135,10 @@ class SpectrumApplyIdeogram4:
         tail_actual_steps,
         max_history,
         debug,
-        history_storage="system_ram",
+        history_storage="auto",
         bootstrap_first_forecast=False,
+        max_consecutive_forecasts=2,
+        forecast_target="hidden",
     ):
         if not enabled:
             return (model,)
@@ -133,6 +164,8 @@ class SpectrumApplyIdeogram4:
             history_storage=str(history_storage),
             debug=bool(debug),
             bootstrap_first_forecast=effective_bootstrap,
+            max_consecutive_forecasts=int(max_consecutive_forecasts),
+            forecast_target=str(forecast_target),
         ).validate()
 
         patched = model.clone()
